@@ -136,14 +136,254 @@ function panelRequireLoginRedirect(): never
     exit;
 }
 
-/** Block web downloads of `.env` when Apache allows `.htaccess`. */
+/**
+ * Protect `.env` and route `/api/*` into `index.php` (same-origin Identity / buyer bridge).
+ * LiteSpeed and Apache honor these rules when AllowOverride is enabled.
+ */
 function panelProtectEnvFile(): void
 {
     $htaccess = __DIR__.'/.htaccess';
-    if (is_file($htaccess) || is_link($htaccess)) {
+    $desired = <<<'HT'
+<Files ".env">
+Require all denied
+</Files>
+RewriteEngine On
+RewriteRule ^api(?:/|$) index.php [QSA,L]
+HT;
+    if (is_link($htaccess)) {
         return;
     }
-    @file_put_contents($htaccess, "<Files \".env\">\nRequire all denied\n</Files>\n");
+    $current = is_file($htaccess) ? (string) @file_get_contents($htaccess) : '';
+    if ($current === $desired) {
+        return;
+    }
+    // Preserve unknown custom rules; only upgrade the stock env-deny snippet or empty file.
+    if ($current !== '' && !str_contains($current, 'Require all denied') && !str_contains($current, 'RewriteRule ^api')) {
+        return;
+    }
+    @file_put_contents($htaccess, $desired."\n");
+}
+
+/** Request path for the OEM front controller (supports rewritten `/api/*`). */
+function panelRequestPath(): string
+{
+    $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+
+    return is_string($path) ? $path : '/';
+}
+
+function panelIsApiBridgePath(string $path): bool
+{
+    return str_starts_with($path, '/api/v1')
+        || $path === '/api/health'
+        || $path === '/api/bound-application';
+}
+
+/**
+ * Same-origin reverse proxy to Fonitas REST (Identity cookies + buyer APIs).
+ * Mirrors customer/src/UpstreamProxy.php for signed single-file installs.
+ */
+function panelProxyApi(string $origin, array $state): never
+{
+    $path = panelRequestPath();
+    $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+
+    if ($path === '/api/health') {
+        if ($method !== 'GET') {
+            header('Allow: GET');
+            panelFail(405, 'Method unavailable.');
+        }
+        if ($state === [] || !is_string($state['credential'] ?? null)) {
+            http_response_code(503);
+            header('Content-Type: application/json; charset=utf-8');
+            echo '{"error":"installation_unavailable"}';
+            exit;
+        }
+        try {
+            [$status] = panelHttp(
+                PANEL_API.'/application',
+                16384,
+                ['Origin: '.$origin, 'Authorization: Bearer '.$state['credential']],
+            );
+            header('Content-Type: application/json; charset=utf-8');
+            if ($status === 200) {
+                echo '{"status":"ready"}';
+                exit;
+            }
+            http_response_code(503);
+            echo '{"error":"installation_binding_invalid"}';
+        } catch (RuntimeException) {
+            http_response_code(503);
+            header('Content-Type: application/json; charset=utf-8');
+            echo '{"error":"installation_unavailable"}';
+        }
+        exit;
+    }
+
+    if ($path === '/api/bound-application') {
+        if ($method !== 'GET') {
+            header('Allow: GET');
+            panelFail(405, 'Method unavailable.');
+        }
+        if ($state === []) {
+            http_response_code(503);
+            header('Content-Type: application/json; charset=utf-8');
+            echo '{"error":"installation_binding_invalid"}';
+            exit;
+        }
+        try {
+            [$status, $body] = panelHttp(
+                PANEL_API.'/application',
+                16384,
+                ['Origin: '.$origin, 'Authorization: Bearer '.$state['credential']],
+            );
+            $payload = json_decode($body, true);
+            $application = is_array($payload) ? ($payload['data']['application'] ?? null) : null;
+            $id = is_array($application) ? ($application['public_id'] ?? null) : null;
+            header('Content-Type: application/json; charset=utf-8');
+            if ($status !== 200 || !is_string($id)) {
+                http_response_code(503);
+                echo '{"error":"installation_binding_invalid"}';
+                exit;
+            }
+            echo json_encode([
+                'application_id' => $id,
+                'name' => is_string($application['name'] ?? null) ? $application['name'] : null,
+                'status' => is_string($application['status'] ?? null) ? $application['status'] : null,
+            ], JSON_THROW_ON_ERROR);
+        } catch (RuntimeException) {
+            http_response_code(503);
+            header('Content-Type: application/json; charset=utf-8');
+            echo '{"error":"installation_binding_invalid"}';
+        }
+        exit;
+    }
+
+    if (!str_starts_with($path, '/api/v1')) {
+        http_response_code(404);
+        header('Content-Type: application/json; charset=utf-8');
+        echo '{"error":"not_found"}';
+        exit;
+    }
+    if (!extension_loaded('curl')) {
+        http_response_code(503);
+        header('Content-Type: application/json; charset=utf-8');
+        echo '{"error":"proxy_unavailable"}';
+        exit;
+    }
+
+    $query = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_QUERY);
+    $forward = $path.(is_string($query) && $query !== '' ? '?'.$query : '');
+    $url = 'https://api.fonitas.com'.$forward;
+    $curl = curl_init($url);
+    if ($curl === false) {
+        http_response_code(503);
+        header('Content-Type: application/json; charset=utf-8');
+        echo '{"error":"proxy_unavailable"}';
+        exit;
+    }
+
+    $headers = [
+        'Accept: application/json',
+        'Origin: '.$origin,
+    ];
+    $contentType = $_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? '';
+    if (is_string($contentType) && $contentType !== '') {
+        $headers[] = 'Content-Type: '.$contentType;
+    }
+    $csrf = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
+    if (is_string($csrf) && $csrf !== '') {
+        $headers[] = 'X-CSRF-Token: '.$csrf;
+    }
+    $cookie = $_SERVER['HTTP_COOKIE'] ?? '';
+    if (is_string($cookie) && $cookie !== '') {
+        $headers[] = 'Cookie: '.$cookie;
+    }
+    $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
+    if (is_string($auth) && $auth !== '') {
+        $headers[] = 'Authorization: '.$auth;
+    }
+
+    $body = '';
+    if (!in_array($method, ['GET', 'HEAD'], true)) {
+        $raw = file_get_contents('php://input');
+        $body = is_string($raw) ? $raw : '';
+        if (strlen($body) > 2_097_152) {
+            http_response_code(413);
+            header('Content-Type: application/json; charset=utf-8');
+            echo '{"error":"payload_too_large"}';
+            exit;
+        }
+    }
+
+    $responseHeaders = [];
+    curl_setopt_array($curl, [
+        CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_HTTPHEADER => $headers,
+        CURLOPT_POSTFIELDS => $body === '' ? null : $body,
+        CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 30,
+        CURLOPT_HEADERFUNCTION => static function ($handle, string $header) use (&$responseHeaders): int {
+            $len = strlen($header);
+            $line = trim($header);
+            if ($line === '' || str_starts_with(strtolower($line), 'http/')) {
+                return $len;
+            }
+            $responseHeaders[] = $line;
+
+            return $len;
+        },
+        CURLOPT_RETURNTRANSFER => true,
+    ]);
+
+    $responseBody = curl_exec($curl);
+    if ($responseBody === false) {
+        http_response_code(502);
+        header('Content-Type: application/json; charset=utf-8');
+        echo '{"error":"upstream_unavailable"}';
+        exit;
+    }
+    $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+    curl_close($curl);
+
+    http_response_code($status > 0 ? $status : 502);
+    header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
+
+    foreach ($responseHeaders as $header) {
+        $lower = strtolower($header);
+        if (str_starts_with($lower, 'transfer-encoding:') || str_starts_with($lower, 'content-length:')) {
+            continue;
+        }
+        if (str_starts_with($lower, 'set-cookie:')) {
+            $value = substr($header, strlen('Set-Cookie:'));
+            $parts = array_map('trim', explode(';', $value));
+            $out = [];
+            foreach ($parts as $i => $part) {
+                if ($i === 0) {
+                    $out[] = $part;
+                    continue;
+                }
+                if (str_starts_with(strtolower($part), 'domain=')) {
+                    continue;
+                }
+                $out[] = $part;
+            }
+            header('Set-Cookie: '.implode('; ', $out), false);
+            continue;
+        }
+        if (str_starts_with($lower, 'content-type:')
+            || str_starts_with($lower, 'x-request-id:')
+            || str_starts_with($lower, 'retry-after:')
+            || str_starts_with($lower, 'www-authenticate:')) {
+            header($header, false);
+        }
+    }
+
+    echo is_string($responseBody) ? $responseBody : '';
+    exit;
 }
 
 /** Fail-closed: loopback only when APP_ENV is dev|development and PANEL_ALLOW_LOCALHOST is true. */
@@ -1028,6 +1268,10 @@ if (!extension_loaded('curl') || !extension_loaded('zip') || !extension_loaded('
 }
 panelLoadEnv();
 panelProtectEnvFile();
+if ($runtime && panelIsApiBridgePath(panelRequestPath())) {
+    // Buyer Identity / REST bridge — do not start the admin setup session here.
+    panelProxyApi($origin, $state);
+}
 panelSession($origin, $directory);
 if ($runtime) {
     if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') {
