@@ -1,7 +1,9 @@
 /**
  * Identity API for public registration and email verification (OEM customer profile).
  * In DEV, use the Vite proxy (`/fonitas-api`) so localhost does not depend on CORS.
- * OEM production builds set VITE_OEM_SAME_ORIGIN_API and talk to `/api/v1` (customer PHP bridge).
+ * OEM production builds set VITE_OEM_SAME_ORIGIN_API and talk to `/index.php/api/v1`
+ * (PHP PATH_INFO bridge — works without document-root rewrite). `/api/v1` still works when
+ * setup.php has written the `/api/` front controller or root rewrite.
  * Buyers register in the application-owned Identity realm (not tenant `fonitas`).
  */
 const viteEnv = import.meta.env ?? {};
@@ -11,7 +13,7 @@ export const identityApi = (
   || (viteEnv.DEV
     ? "/fonitas-api/api/v1"
     : viteEnv.VITE_OEM_SAME_ORIGIN_API === "true"
-      ? "/api/v1"
+      ? "/index.php/api/v1"
       : "https://api.fonitas.com/api/v1")
 );
 

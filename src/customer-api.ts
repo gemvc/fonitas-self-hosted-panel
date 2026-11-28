@@ -3,7 +3,7 @@
  * Uses credentials + CSRF like Identity cookie mutations.
  *
  * DEV: Vite `/fonitas-api` proxy.
- * OEM production (Phase 6): same-origin `/api/v1` via customer PHP bridge.
+ * OEM production (Phase 6): same-origin `/index.php/api/v1` via the installer PHP bridge.
  * Otherwise: direct Fonitas API (CORS + credentials).
  */
 const viteEnv = import.meta.env ?? {};
@@ -14,7 +14,7 @@ export const customerApiBase = (
   || (viteEnv.DEV
     ? "/fonitas-api/api/v1"
     : viteEnv.VITE_OEM_SAME_ORIGIN_API === "true"
-      ? "/api/v1"
+      ? "/index.php/api/v1"
       : "https://api.fonitas.com/api/v1")
 );
 

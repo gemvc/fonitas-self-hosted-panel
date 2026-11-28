@@ -164,12 +164,50 @@ HT;
     @file_put_contents($htaccess, $desired."\n");
 }
 
-/** Request path for the OEM front controller (supports rewritten `/api/*`). */
+/**
+ * Physical `/api` front controller so buyer Identity works even when the document-root
+ * rewrite is ignored (common on LiteSpeed until AllowOverride / rewrite is confirmed).
+ * Existing OEM JS calls `/api/v1/…`; this directory catches those paths.
+ */
+function panelEnsureApiBridgeEntrypoint(): void
+{
+    $apiDir = __DIR__.'/api';
+    if (!is_dir($apiDir) && !@mkdir($apiDir, 0755)) {
+        return;
+    }
+    $htaccess = $apiDir.'/.htaccess';
+    $desiredHt = "RewriteEngine On\nRewriteBase /api/\nRewriteRule ^ index.php [QSA,L]\n";
+    if (!is_link($htaccess)) {
+        $currentHt = is_file($htaccess) ? (string) @file_get_contents($htaccess) : '';
+        if ($currentHt !== $desiredHt) {
+            @file_put_contents($htaccess, $desiredHt);
+        }
+    }
+    $index = $apiDir.'/index.php';
+    $desiredIndex = "<?php\ndefine('PANEL_RUNTIME', true);\nrequire dirname(__DIR__).'/setup.php';\n";
+    if (is_link($index)) {
+        return;
+    }
+    $currentIndex = is_file($index) ? (string) @file_get_contents($index) : '';
+    if ($currentIndex !== $desiredIndex) {
+        @file_put_contents($index, $desiredIndex);
+    }
+}
+
+/** Request path for the OEM front controller (rewritten `/api/*` or `/index.php/api/*`). */
 function panelRequestPath(): string
 {
     $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+    $path = is_string($path) ? $path : '/';
+    if (preg_match('#/index\\.php(/api(?:/.*)?)$#', $path, $matches) === 1) {
+        return $matches[1];
+    }
+    $pathInfo = $_SERVER['PATH_INFO'] ?? '';
+    if (is_string($pathInfo) && str_starts_with($pathInfo, '/api')) {
+        return $pathInfo;
+    }
 
-    return is_string($path) ? $path : '/';
+    return $path;
 }
 
 function panelIsApiBridgePath(string $path): bool
@@ -1268,6 +1306,7 @@ if (!extension_loaded('curl') || !extension_loaded('zip') || !extension_loaded('
 }
 panelLoadEnv();
 panelProtectEnvFile();
+panelEnsureApiBridgeEntrypoint();
 if ($runtime && panelIsApiBridgePath(panelRequestPath())) {
     // Buyer Identity / REST bridge — do not start the admin setup session here.
     panelProxyApi($origin, $state);

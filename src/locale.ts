@@ -17,7 +17,7 @@ const en = {
   emailTaken: "An account with this email already exists for this application. Sign in instead.",
   registerFailed: "Registration could not be completed. Try again.",
   registerInvalid: "Check the name, email, and password (at least 8 characters).",
-  tenantUnavailable: "This installation is not linked to an application Identity realm yet. Finish domain setup, then try again.",
+  tenantUnavailable: "Could not reach this site’s Identity bridge (same-origin /api). Replace signed setup.php from the latest release, open /setup.php once, confirm GET /api/health returns JSON, then try again.",
   mfaHeading: "Two-factor authentication",
   mfaIntro: "Enter the 6-digit code from your authenticator app.",
   mfaCode: "Authentication code",
